@@ -1,0 +1,163 @@
+---
+title: "scRNAseq analysis"
+output: html_document
+date: "2026-08-28"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(SingleCellExperiment)
+library(tidyverse)
+library(dittoSeq)
+library(ggplot2)
+```
+
+```{r}
+mount_path <- "/mnt/immucan_volume/processed_data/NSCLC2_cohort/"
+```
+
+
+```{r}
+sce <- readRDS(file.path(mount_path,"data/scRNAseq/Rout/egfr_sce.rds"))
+table(sce$cell_type)
+sce_tum <- sce[,sce$cell_type == "malignant cell"]
+```
+
+# use metadata from studies to isolate EGFR-mutated samples
+```{r}
+lee <- readxl::read_xlsx(file.path(mount_path,"data/scRNAseq/data/Kim_Lee_2020_metadata.xlsx"), skip = 1)
+lee_pats_mutated <- lee %>% 
+  filter(EGFR != "na", 
+         `Tissue origins` == "tLung") %>%
+  mutate(EGFR_mutation = ifelse(EGFR == "WT", "not mutated", "mutated"),
+         `Patient id` = paste0("Kim_Lee_2020_",`Patient id`)) %>%
+  select(`Patient id`, EGFR_mutation)
+
+lee_mut <- lee_pats_mutated %>%
+  filter(EGFR_mutation == "mutated") %>%
+  pull(`Patient id`)
+lee_not_mut <- lee_pats_mutated %>%
+  filter(EGFR_mutation == "not mutated") %>%
+  pull(`Patient id`)
+
+may <- readxl::read_xlsx(file.path(mount_path,"data/scRNAseq/data/Maynard_et_al_patient_metadata.xlsx"), sheet = 2)
+may_pats <- may %>%
+  filter(Histolgy == "Adenocarcinoma",
+         grepl("EGFR", `Oncogenic Driver Mutation`),
+         `Biopsy Site` == "Lung",
+         `Treatment Hx` == "tx naive") %>%
+  mutate(EGFR_mutation = ifelse(`Oncogenic Driver Mutation` == "WT", "not mutated", "mutated"),
+         `Patient ID` = paste0("Maynard_Bivona_2020_",`Patient ID`)) %>%
+  select(`Patient ID`, EGFR_mutation)
+
+
+
+# clean  up object
+cur_dat <- as.data.frame(colData(sce))
+table(sce$origin)
+unique(cur_dat$EGFR_mutation)
+cur_dat <- cur_dat %>%
+  mutate(EGFR_mutation = as.character(EGFR_mutation)) %>%
+  mutate(EGFR_mutation = ifelse(donor_id %in% lee_mut, "mutated", EGFR_mutation),
+         EGFR_mutation = ifelse(donor_id %in% lee_not_mut, "not mutated", EGFR_mutation),
+         EGFR_mutation = ifelse(donor_id %in% may_pats$`Patient ID`, "mutated", EGFR_mutation))
+
+table(cur_dat$study,cur_dat$EGFR_mutation)
+colData(sce) <- DataFrame(cur_dat)
+
+table(sce$study, sce$EGFR_mutation)
+
+# filter only tumor
+
+tumor <- sce[,sce$origin == "tumor_primary"]
+met <- sce[,sce$origin == "tumor_metastasis"]
+
+
+tumor <- tumor[,tumor$cell_type_major == "Tumor cells"]
+met <- met[,met$cell_type_major == "Tumor cells"]
+
+rownames(tumor) <- rowData(tumor)$feature_name
+rownames(met) <- rowData(met)$feature_name
+
+table(tumor$study, tumor$EGFR_mutation)
+table(met$study, met$EGFR_mutation)
+
+ 
+# only LUAD:
+unique(tumor$disease)
+ 
+unique(tumor$is_primary_data)
+unique(tumor$origin)
+unique(tumor$study)
+ 
+```
+
+# mean exp
+
+```{r, fig.height=6, fig.width=10}
+ag_sce <- aggregateAcrossCells(tumor, ids = tumor$donor_id, statistics = "mean",use.assay.type = "X")
+ag_sce
+dittoBoxPlot(ag_sce,var = c("HLA-DRA","HLA-DRB1"),group.by = "EGFR_mutation")
+dittoBoxPlot(ag_sce[,ag_sce$study != "He_Fan_2021"& !is.na(ag_sce$EGFR_mutation)],var = c("HLA-DRA","HLA-DRB1","HLA-DRB5"),group.by = "EGFR_mutation")+ggtitle("excluding He_Fan study")
+ag_sce$EGFR_mutation
+table(ag_sce$disease, ag_sce$study)
+
+# patient number
+table(ag_sce$EGFR_mutation[ag_sce$study != "He_Fan_2021"])
+```
+
+# Figure 4D
+```{r, fig.height=5, fig.width=10}
+library(ggpubr)
+
+geneset <- c("HLA-DRA", "HLA-DRB1")
+exp <- as.data.frame(t(assay(ag_sce[geneset,],"X")))
+
+cdat <- as.data.frame(colData(ag_sce))
+exp$donor_id <- rownames(exp)
+exp <- left_join(exp, cdat,"donor_id")
+exp %>%
+  filter(!study %in%  c("He_Fan_2021")) %>%
+  select(all_of(geneset),donor_id,EGFR_mutation, study) %>%
+  pivot_longer(cols = -c(EGFR_mutation, donor_id, study)) %>%
+  group_by(name) %>%
+  summarise(pw_wt = list(pairwise.wilcox.test(value,as.factor(EGFR_mutation),
+                                              p.adjust.method = "BH"))) %>% 
+  ungroup() %>%
+  mutate(pw_wt_t = map(pw_wt, broom::tidy)) %>% 
+  unnest(pw_wt_t)
+
+p <- exp %>%
+  filter(!study %in%  c("He_Fan_2021")) %>%
+  filter(!is.na(EGFR_mutation)) %>%
+  select(all_of(geneset),donor_id,EGFR_mutation, study) %>%
+  pivot_longer(cols = -c(EGFR_mutation, donor_id, study)) %>%
+  mutate(EGFR_mutation = ifelse(EGFR_mutation == "mutated", TRUE, FALSE)) %>%
+  ggplot(aes(x = EGFR_mutation,y = value, fill = EGFR_mutation))+
+  geom_boxplot(outliers = FALSE)+
+  theme_bw()+
+  facet_wrap(.~name)+
+  stat_compare_means(method = "wilcox.test",label.y = 3, label = "p.format", size = 3)+
+  coord_cartesian(ylim =c(0,3.2))+
+  #geom_jitter(aes(color = study), width = 0.2, size = 1.5)+
+  geom_jitter(aes(color = EGFR_mutation),position = position_jitterdodge(jitter.width = 0.2), size= 1.5)+
+  scale_fill_manual(values = alpha(c("red", "blue"),alpha = 0.6))+
+  scale_color_manual(values = c("red", "blue"))+
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+        legend.position = "none",
+        title = element_text(size = 7))+
+xlab("EGFR")+
+  ggtitle("scRNAseq (Salcher et al., 2022)")
+
+p
+ggsave(filename = "/mnt/immucan_volume/processed_data/NSCLC2_cohort/revised_figures/Figure_4/4D_scRNAseq_validation.pdf",
+       plot = p,
+       device = "pdf",
+       width = 2,
+       height = 2.5)
+```
+
+

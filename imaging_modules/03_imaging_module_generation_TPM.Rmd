@@ -1,0 +1,646 @@
+---
+title: "imaging_module_generation"
+author: "Daniel Schulz"
+date: "2026-07-03"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# imaging modules
+
+Cluster all imaging features by co-variation across patients.
+exp_... and density features live on very different scales, so every
+feature is z-scored first. The feature × feature Pearson correlation
+matrix is then hierarchically clustered to reveal groups of co-varying
+features. Each cluster is summarised as a mean z-score and correlated
+with Bagaev RNA axes for biological annotation.
+
+Outputs:
+figures/feature_correlation_heatmap.pdf  — feature × feature r
+figures/feature_cluster_heatmap.pdf       — features × patients
+figures/cluster_rna_heatmap.pdf           — cluster × Bagaev r
+data/processed/imaging_feature_clusters.csv  — feature → cluster table
+
+```{r}
+library(ComplexHeatmap)
+library(circlize)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+OUT  <- "/mnt/immucan_volume/processed_data/NSCLC2_cohort/Figures/scores_for_sharing"
+
+FIGURES <- "/mnt/immucan_volume/processed_data/NSCLC2_cohort/revised_figures/"
+
+# ── Tuning ────────────────────────────────────────────────────────────────────
+MIN_PATIENTS     <- 20     # drop features with fewer non-NA patients
+HC_METHOD        <- "ward.D2"
+N_FEAT_CLUSTERS  <- NULL   # NULL → TREE_HEIGHT auto-cut; integer overrides
+TREE_HEIGHT      <- 0.8    # 
+MIN_CLUSTER_SIZE <- 3      # drop clusters smaller than this (noise / singletons)
+N_META_CLUSTERS  <- 7      # number of meta-clusters (group imaging clusters by RNA profile)
+
+# ── Load ──────────────────────────────────────────────────────────────────────
+imaging_mat <- readRDS(file.path(OUT, "imaging_mat.rds"))
+rna_scores  <- readRDS(file.path(OUT, "rna_scores_tpm.rds"))
+
+cat("Imaging matrix:", nrow(imaging_mat), "patients ×", ncol(imaging_mat), "features\n")
+cat("RNA scores    :", nrow(rna_scores),  "patients ×", ncol(rna_scores),  "axes\n")
+
+# ── 1. Filter low-coverage features ──────────────────────────────────────────
+n_obs    <- colSums(!is.na(imaging_mat))
+keep     <- names(n_obs)[n_obs >= MIN_PATIENTS]
+img_filt <- imaging_mat[, keep, drop = FALSE]
+cat("Retained", length(keep), "/", ncol(imaging_mat),
+    "features with ≥", MIN_PATIENTS, "patients\n")
+
+```
+
+
+# cluster imaging features
+
+```{r}
+img_z <- scale(img_filt)
+
+# Remove any features that had zero variance (scale() returns NaN)
+zero_var <- apply(img_z, 2, function(x) any(is.nan(x)))
+if (any(zero_var)) {
+  cat("Dropping", sum(zero_var), "zero-variance features\n")
+  img_z <- img_z[, !zero_var, drop = FALSE]
+}
+cat("Final feature set for clustering:", ncol(img_z), "features\n")
+
+# ── 3. Feature × feature Pearson correlation ─────────────────────────────────
+feat_cor <- cor(img_z, use = "pairwise.complete.obs")
+
+# ── 4. Hierarchical clustering of features ────────────────────────────────────
+# (1 - r) / 2 maps r ∈ [-1, 1] → distance ∈ [0, 1], preserving sign:
+# anti-correlated features (r = -1) get max distance.
+feat_dist <- as.dist((1 - feat_cor) / 2)
+feat_hc   <- hclust(feat_dist, method = HC_METHOD)
+
+raw_cl <- if (!is.null(N_FEAT_CLUSTERS)) {
+  cutree(feat_hc, k = N_FEAT_CLUSTERS)
+} else {
+  cutree(feat_hc, h = TREE_HEIGHT)
+}
+
+# Keep only clusters with ≥ MIN_CLUSTER_SIZE features
+valid_cl  <- as.integer(names(which(table(raw_cl) >= MIN_CLUSTER_SIZE)))
+cl_keep   <- raw_cl[raw_cl %in% valid_cl]
+
+# Relabel clusters 1:K in left-to-right dendrogram order
+dend_cl_order <- unique(raw_cl[feat_hc$labels[feat_hc$order]])
+dend_cl_order <- dend_cl_order[dend_cl_order %in% valid_cl]
+lbl_map       <- setNames(seq_along(dend_cl_order), as.character(dend_cl_order))
+feat_cl       <- lbl_map[as.character(cl_keep)]
+names(feat_cl) <- names(cl_keep)
+
+K <- max(feat_cl)
+n_dropped <- sum(!raw_cl %in% valid_cl)
+cat("\nCut at height", TREE_HEIGHT, "→", K, "clusters",
+    "(", n_dropped, "features in clusters <", MIN_CLUSTER_SIZE, "dropped )\n")
+cat("Cluster sizes:\n"); print(sort(table(feat_cl), decreasing = TRUE))
+
+# Within each cluster, identify the most central feature
+# (highest mean |r| with other cluster members)
+central_features <- sapply(1:K, function(cl) {
+  feats <- names(feat_cl)[feat_cl == cl]
+  if (length(feats) == 1) return(feats)
+  sub   <- feat_cor[feats, feats, drop = FALSE]
+  diag(sub) <- NA
+  mean_r <- rowMeans(abs(sub), na.rm = TRUE)
+  names(which.max(mean_r))
+})
+cat("\nMost central feature per cluster:\n")
+for (cl in 1:K)
+  cat(sprintf("  C%02d: %s\n", cl, central_features[cl]))
+```
+
+
+# mean expression across clusters
+
+Here we will calculate the mean of z-scored features for the K initial clusters, NA-tolerant
+```{r}
+cluster_scores <- do.call(cbind, lapply(1:K, function(cl) {
+  feats <- names(feat_cl)[feat_cl == cl]
+  sub   <- img_z[rownames(imaging_mat), feats, drop = FALSE]
+  if (length(feats) == 1) as.numeric(sub[, 1])
+  else rowMeans(sub, na.rm = TRUE)
+}))
+colnames(cluster_scores) <- paste0("C", sprintf("%02d", 1:K))
+rownames(cluster_scores) <- rownames(imaging_mat)
+```
+
+# meta clustering with RNA
+
+Hierarchically cluster the K imaging clusters using their Bagaev RNA
+correlation profiles as coordinates. Cutting this dendrogram at
+N_META_CLUSTERS groups clusters with similar biological associations.
+
+```{r}
+# ── 6. Cluster × Bagaev RNA axis correlations ─────────────────────────────────
+shared_pts <- intersect(rownames(cluster_scores), rownames(rna_scores))
+cat("\nPatients with both imaging and RNA data:", length(shared_pts), "\n")
+
+cl_rna_cor <- cor(
+  cluster_scores[shared_pts, , drop = FALSE],
+  rna_scores[shared_pts,     , drop = FALSE],
+  use = "pairwise.complete.obs"
+)
+
+cl_dist  <- dist(cl_rna_cor,    method = "euclidean")
+rna_dist <- dist(t(cl_rna_cor), method = "euclidean")
+cl_hc2   <- hclust(cl_dist,  method = "ward.D2")
+rna_hc2  <- hclust(rna_dist, method = "ward.D2")
+
+meta_raw  <- cutree(cl_hc2, k = N_META_CLUSTERS)
+meta_dend_order <- unique(meta_raw[cl_hc2$order])
+meta_lbl_map    <- setNames(seq_along(meta_dend_order), as.character(meta_dend_order))
+meta_cl         <- meta_lbl_map[as.character(meta_raw)]  # cluster label → meta-cluster
+names(meta_cl)  <- paste0("C", sprintf("%02d", 1:K))
+
+cat("\nMeta-cluster sizes (N =", N_META_CLUSTERS, "):\n")
+print(table(meta_cl))
+
+# ── 6c. Diagnostics: validate N_META_CLUSTERS choice ─────────────────────────
+# Silhouette width sweep (k = 2 … min(K-1, 12)) and a dendrogram with the
+# chosen cut shown as a dashed line.
+
+max_k <- min(K - 1, 12)
+sil_k <- sapply(2:max_k, function(kk) {
+  labels <- cutree(cl_hc2, k = kk)
+  sil    <- cluster::silhouette(labels, cl_dist)
+  mean(sil[, "sil_width"])
+})
+
+sil_df <- data.frame(k = 2:max_k, avg_sil = sil_k)
+
+p_sil <- ggplot(sil_df, aes(x = k, y = avg_sil)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(size = 3, color = "steelblue") +
+  geom_vline(xintercept = N_META_CLUSTERS, color = "firebrick",
+             linetype = "dashed", linewidth = 0.8) +
+  annotate("text", x = N_META_CLUSTERS + 0.2, y = max(sil_k),
+           label = paste0("k = ", N_META_CLUSTERS),
+           hjust = 0, color = "firebrick", size = 3.5) +
+  scale_x_continuous(breaks = 2:max_k) +
+  labs(title    = "Meta-cluster silhouette width across k")+
+  theme_bw(base_size = 11)
+
+# Height midpoint bracketing the k = N_META_CLUSTERS cut on the dendrogram
+cut_heights <- sort(cl_hc2$height, decreasing = TRUE)
+cut_h <- mean(cut_heights[c(N_META_CLUSTERS - 1, N_META_CLUSTERS)])
+
+pdf( file = "/mnt/immucan_volume/processed_data/NSCLC2_cohort/revised_figures/Figure_3_supp/S3B_image_module_SIL_diagnostics_TPM.pdf", width = 5, height = 3)
+
+print(p_sil)
+
+dev.off()
+
+pdf( file = "/mnt/immucan_volume/processed_data/NSCLC2_cohort/revised_figures/Figure_3_supp/S3B_image_module_DEND_diagnostics_TPM.pdf", width = 6, height = 3)
+
+plot(as.dendrogram(cl_hc2),
+     #leaflab = "none",
+     main    = "Meta-cluster dendrogram evaluation",
+     ylab    = "Height",
+     cex.main = 0.8)
+abline(h = cut_h, col = "firebrick", lty = 2, lwd = 1.5)
+dev.off()
+
+# Map meta-cluster assignment down to individual features
+feat_meta <- meta_cl[paste0("C", sprintf("%02d", feat_cl))]
+names(feat_meta) <- names(feat_cl)
+
+meta_col <- setNames(
+  colorRampPalette(c("#E64B35","#4DBBD5","#00A087","#3C5488",
+                     "#F39B7F","#91D1C2","#8491B4","#DC0000"))(N_META_CLUSTERS),
+  as.character(1:N_META_CLUSTERS))
+```
+
+# S3A Figure of imaging clusters
+```{r, fig.height=8, fig.width=9}
+
+# Features in original co-variance dendrogram order (shows correlation blocks)
+feat_sorted  <- names(feat_cl)[feat_hc$labels[feat_hc$order] %in% names(feat_cl)]
+feat_sorted  <- feat_sorted[!is.na(feat_sorted)]
+ord <- feat_hc$labels[feat_hc$order]
+feat_sorted <- ord[ord %in% names(feat_cl)]
+
+cl_sorted    <- feat_cl[feat_sorted]
+meta_sorted  <- feat_meta[feat_sorted]
+panel_sorted <- sub("_.*", "", feat_sorted)
+
+cluster_col <- setNames(
+  colorRampPalette(c("#3C5488","#E64B35","#00A087","#F39B7F","#8491B4",
+                     "#91D1C2","#DC0000","#7E6148","#4DBBD5","#B09C85",
+                     "#FFDC91","#80B1D3","#FB8072","#BC80BD","#CCEBC5"))(K),
+  as.character(1:K))
+
+panel_pal <- setNames(
+  colorRampPalette(c("#66C2A5","#FC8D62","#8DA0CB","#E78AC3",
+                     "#A6D854","#FFD92F","#E5C494","#B3B3B3"))(
+    length(unique(panel_sorted))),
+  sort(unique(panel_sorted)))
+
+row_ann <- rowAnnotation(
+  #Meta = meta_sorted,
+  Panel   = panel_sorted,
+  Cluster = as.character(cl_sorted),
+  col     = list(Meta    = meta_col,
+                 Panel   = panel_pal,
+                 Cluster = cluster_col),
+  annotation_name_gp = gpar(fontsize = 10),
+  show_annotation_name = TRUE,
+  width = unit(9, "mm"))
+
+cor_col <- colorRamp2(c(-1, 0, 1), c("#2166AC", "white", "#B2182B"))
+
+ht_cor <- Heatmap(
+  feat_cor[feat_sorted, feat_sorted],
+  name              = "Pearson r",
+  col               = cor_col,
+  cluster_rows      = FALSE,
+  cluster_columns   = FALSE,
+  row_split         = factor(cl_sorted, levels = 1:K),
+  column_split      = factor(cl_sorted, levels = 1:K),
+  show_row_names    = FALSE,
+  show_column_names = FALSE,
+  left_annotation   = row_ann,
+  row_title         = paste0("C", 1:K),   # one label per split level, in order 1:K
+  column_title      = paste0("Imaging feature correlations  (",
+                              length(feat_sorted), " features, ", K, " clusters)"),
+  column_title_gp   = gpar(fontsize = 12),
+  row_title_gp      = gpar(fontsize = 10),
+  row_title_rot = 0,
+  column_title_rot  = 0,
+  heatmap_legend_param = list(title = "Pearson r")
+)
+
+pdf("/mnt/immucan_volume/processed_data/NSCLC2_cohort/revised_figures/Figure_3_supp/S3A_feature_correlation_heatmap_TPM.pdf",
+    width = 14, height = 8)
+draw(ht_cor)
+dev.off()
+```
+
+
+# 2A imaging modules
+```{r, fig.height=8, fig.width=10}
+#meta_cluster_names <-structure(c("Highly_inflamed","Thelper_MHCII", "Mixed","Inflamed_proliferating","Medium_inflamed","Proliferating","Neutrophils","Cold"),
+#                               names = c(paste0("M",c(1:8))))
+#
+#meta_cluster_names <-structure(c("Highly_inflamed","Thelper_MHCII", "Mixed","Inflamed_proliferating","Proliferating","Neutrophils","Cold"),
+#                               names = c(paste0("M",c(1:7))))
+
+meta_cluster_names <-structure(c("Cold_fibrotic","Cold_proliferating","Thelper_MHCII","Highly_inflamed","Medium_inflamed", "TAN", "Mixed"),
+                               names = c(paste0("M",c(1:7))))
+
+
+
+# ── 9. Figure: cluster × Bagaev RNA axis correlation heatmap ─────────────────
+# Rows (imaging clusters) ordered by cl_hc2, split by meta-cluster.
+# RNA axes (columns) ordered by rna_hc2.
+# cl_hc2 and rna_hc2 were computed in block 6b.
+
+cl_rna_ordered  <- cl_rna_cor[cl_hc2$order, rna_hc2$order, drop = FALSE]
+meta_cl_ordered <- meta_cl[rownames(cl_rna_ordered)]
+
+row_ann_rna <- rowAnnotation(
+  Meta = as.character(meta_cl_ordered),
+  col  = list(Meta = meta_col),
+  annotation_name_gp = gpar(fontsize = 10),
+  annotation_name_rot = 45,
+  width = unit(4, "mm"),
+  show_legend = FALSE)
+
+r_range <- max(abs(cl_rna_cor), na.rm = TRUE)
+r_col   <- colorRamp2(c(-r_range, 0, r_range), c("#2166AC", "white", "#B2182B"))
+
+ht_rna <- Heatmap(
+  cl_rna_ordered,
+  name              = "Pearson r",
+  col               = r_col,
+  cluster_rows      = FALSE,
+  cluster_columns   = FALSE,
+  row_split         = factor(meta_cl_ordered, levels = 1:N_META_CLUSTERS),
+  row_names_gp      = gpar(fontsize = 14),
+  column_names_gp   = gpar(fontsize = 13),
+  row_title_rot = 0,
+  column_names_rot  = 45,
+  #row_labels        = paste0(rownames(cl_rna_ordered), " (",
+  #                            table(feat_cl)[sub("^C0*", "", rownames(cl_rna_ordered))],
+  #                            ")"),
+  row_labels        = rownames(cl_rna_ordered),
+  left_annotation   = row_ann_rna,
+  row_title         = meta_cluster_names[paste0("M", 1:N_META_CLUSTERS)],
+  row_title_gp      = gpar(fontsize = 14, fontface = "bold"),
+  column_title      = "Imaging modules",
+  column_title_gp   = gpar(fontsize = 14),
+  #cell_fun          = function(j, i, x, y, width, height, fill) {
+  #  r <- cl_rna_ordered[i, j]
+  #  if (!is.na(r) && abs(r) >= 0.3)
+  #    grid.text(sprintf("%.2f", r), x, y, gp = gpar(fontsize = 7))
+  #},
+  heatmap_legend_param = list(
+    title       = "Pearson r",
+    title_gp    = gpar(fontsize = 14),
+    labels_gp   = gpar(fontsize = 12),
+    legend_height = unit(6, "cm"),
+    grid_width  = unit(0.6, "cm")
+  )
+)
+
+pdf("/mnt/immucan_volume/processed_data/NSCLC2_cohort/revised_figures/Figure_2/2A_cluster_rna_heatmap_TPM.pdf",
+    width  =12,
+    height = 12)
+draw(ht_rna)
+dev.off()
+
+```
+
+
+# feature export
+```{r}
+# Feature → meta-cluster assignment (all imaging features)
+cluster_df <- data.frame(
+  feature           = names(feat_cl),
+  cluster           = as.integer(feat_cl),
+  meta_cluster      = as.integer(feat_meta[names(feat_cl)]),
+  meta_cluster_name = meta_cluster_names[paste0("M", feat_meta[names(feat_cl)])],
+  panel             = sub("_.*", "", names(feat_cl)),
+  central_feature   = names(feat_cl) %in% central_features,
+  stringsAsFactors  = FALSE
+)
+cluster_df <- cluster_df[order(cluster_df$meta_cluster, cluster_df$cluster), ]
+write.csv(cluster_df,
+          file.path(OUT, "imaging_feature_clusters_TPM.csv"),
+          row.names = FALSE)
+
+# Per-patient meta-cluster scores (mean of z-scored features per meta-cluster)
+meta_scores <- do.call(cbind, lapply(1:N_META_CLUSTERS, function(mc) {
+  feats <- names(feat_meta)[feat_meta == mc]
+  sub   <- img_z[rownames(imaging_mat), feats, drop = FALSE]
+  if (length(feats) == 1) as.numeric(sub[, 1])
+  else rowMeans(sub, na.rm = TRUE)
+}))
+colnames(meta_scores) <- meta_cluster_names[paste0("M", 1:N_META_CLUSTERS)]
+rownames(meta_scores) <- rownames(imaging_mat)
+
+# Set all-NA patients to NA (missing entire meta-cluster)
+all_miss <- rowSums(!is.na(img_z[rownames(imaging_mat),
+                                  names(feat_meta), drop = FALSE])) == 0
+meta_scores[all_miss, ] <- NA
+
+write.csv(
+  data.frame(immucan_id = rownames(meta_scores), meta_scores, check.names = FALSE),
+  file.path(OUT, "patient_imaging_meta_cluster_scores_tpm.csv"),
+  row.names = FALSE)
+saveRDS(meta_scores, file.path(OUT, "patient_imaging_meta_cluster_scores_tpm.rds"))
+```
+
+
+
+# correlation with mofa LFs
+
+```{r}
+mofa <- readRDS(file.path(OUT,"MOFA/mofa_V6_minor.rds"))
+
+lf_raw <- as.data.frame(get_factors(mofa)[["group1"]])   # or [[1]]
+
+lf_raw <- lf_raw %>%
+  mutate(immucan_id = rownames(lf_raw),
+         immucan_id = gsub("_","-",immucan_id))
+
+meta_scores_df <- as.data.frame(meta_scores)
+meta_scores_df$immucan_id <- rownames(meta_scores_df)
+rownames(meta_scores_df) <- NULL
+
+df <- left_join(meta_scores_df,lf_raw,"immucan_id")
+
+
+cor(df %>%
+      dplyr::select(-immucan_id), use = "pairwise.complete.obs") %>%
+  as.data.frame() %>%
+  dplyr::select(Factor1, Factor2, Factor3, Factor4, Factor5, Factor6) %>%
+  dplyr::slice(1:7) %>%
+  pheatmap(color = colorRampPalette(c("dark blue", "white", "dark red"))(100),
+         breaks = seq(-1, 1, length.out = 101))
+```
+
+# survival association
+NOTE: clinical data is available upon request from EORTC
+```{r}
+library(tidyverse)
+library(survival)
+meta_scores
+clin_dat <- read_csv("/mnt/immucan_volume/clinical_data/Lung_NSCLC2/2026_final/clinical.csv")
+cur_dat <- left_join(as.data.frame(meta_scores_df), clin_dat,by= "immucan_id") %>%
+  ungroup() %>%
+  mutate(LUAD_vs_LUSC = ifelse(is.na(LUAD_vs_LUSC),"Other",LUAD_vs_LUSC),
+         LUAD_vs_LUSC = ifelse(LUAD_vs_LUSC == "Adenocarcinoma","LUAD",LUAD_vs_LUSC),
+         LUAD_vs_LUSC = ifelse(LUAD_vs_LUSC == "Squamous cell carcinoma","LUSC",LUAD_vs_LUSC))
+
+
+
+p.list <- list()
+for(j in c("LUAD", "LUSC", "Other")) {
+  df <- cur_dat %>%
+    filter(LUAD_vs_LUSC == j)
+  
+  surv_ob <- survival::Surv(df$time_to_event,df$censoring)
+  for (i in colnames(meta_scores)[1:7]) {
+    p.list[[paste0(j, "_", i)]] <- survival::coxph( as.formula(paste0("surv_ob ~ ", i)),
+                                                    data = df) 
+  }
+
+}
+
+df <- data.frame(HR =      unlist(lapply(p.list, function(x){summary(x)$coefficients[,"exp(coef)"]})),
+                 p.value = unlist(lapply(p.list, function(x){summary(x)$coefficients[, "Pr(>|z|)"]})),
+                 lower_conf = unlist(lapply(p.list, function(x){summary(x)$conf.int[, "lower .95"]})),
+                 upper_conf = unlist(lapply(p.list, function(x){summary(x)$conf.int[, "upper .95"]}))) 
+
+df1 <- df %>% 
+  mutate(hist = stringr::str_split_i(rownames(df),"_",1),
+         feature = gsub("LUAD_|LUSC_|Other_","", rownames(df)))
+  
+df1
+
+p <- df1 %>%
+  ggplot(aes(x = HR,y = feature, col = hist))+
+  geom_point(size = 2)+
+  facet_wrap(.~hist)+
+  geom_errorbar(aes(xmin=lower_conf, xmax = upper_conf),lwd =1,width = 0.3)+
+  theme(axis.text.x = element_text(angle = 90, vjust = 1, hjust= 1))+
+  #scale_y_discrete(labels = function(x) str_split_i(x,"_",2))+
+  scale_x_log10()+
+  theme_bw()+
+  geom_vline(xintercept = 1,linetype = "dashed")+
+  geom_text(aes(label = paste0("p : ",round(p.value,digits = 3))),
+            col = "black",
+            vjust = -1,
+            inherit.aes = TRUE)+
+  scale_color_manual(values = c("LUAD" = "blue", "LUSC" = "orange", "Other" = "gray40", "All" = "black"),name = "Histology")+
+  theme(axis.text.x = element_text(size = 10),
+        axis.text.y = element_text(size = 10),
+        axis.title.x = element_text(size = 10),
+        axis.title.y = element_text(size = 10))+
+  labs(x = "HR",y = "Histology")
+
+p
+```
+
+# survival for individual clusters
+
+```{r, fig.height=20, fig.width=6}
+cluster_scores <- as.data.frame(cluster_scores)
+cluster_scores <- cluster_scores %>%
+  mutate(immucan_id = rownames(cluster_scores))
+rownames(cluster_scores) <- NULL
+cur_dat <- left_join(cluster_scores, clin_dat,by= "immucan_id") %>%
+  ungroup() %>%
+  mutate(LUAD_vs_LUSC = ifelse(is.na(LUAD_vs_LUSC),"Other",LUAD_vs_LUSC),
+         LUAD_vs_LUSC = ifelse(LUAD_vs_LUSC == "Adenocarcinoma","LUAD",LUAD_vs_LUSC),
+         LUAD_vs_LUSC = ifelse(LUAD_vs_LUSC == "Squamous cell carcinoma","LUSC",LUAD_vs_LUSC))
+
+
+p.list <- list()
+for(j in c("LUAD", "LUSC", "Other")) {
+  df <- cur_dat %>%
+    filter(LUAD_vs_LUSC == j)
+  
+  surv_ob <- survival::Surv(df$time_to_event,df$censoring)
+  for (i in colnames(cur_dat)[1:29]) {
+    p.list[[paste0(j, "_", i)]] <- survival::coxph( as.formula(paste0("surv_ob ~ ", i)),
+                                                    data = df) 
+  }
+
+}
+
+df <- data.frame(HR =      unlist(lapply(p.list, function(x){summary(x)$coefficients[,"exp(coef)"]})),
+                 p.value = unlist(lapply(p.list, function(x){summary(x)$coefficients[, "Pr(>|z|)"]})),
+                 lower_conf = unlist(lapply(p.list, function(x){summary(x)$conf.int[, "lower .95"]})),
+                 upper_conf = unlist(lapply(p.list, function(x){summary(x)$conf.int[, "upper .95"]}))) 
+
+df1 <- df %>% 
+  mutate(hist = stringr::str_split_i(rownames(df),"_",1),
+         feature = gsub("LUAD_|LUSC_|Other_","", rownames(df)))
+  
+df1
+
+p <- df1 %>%
+  ggplot(aes(x = HR,y = feature, col = hist))+
+  geom_point(size = 2)+
+  facet_wrap(.~hist)+
+  geom_errorbar(aes(xmin=lower_conf, xmax = upper_conf),lwd =1,width = 0.3)+
+  theme(axis.text.x = element_text(angle = 90, vjust = 1, hjust= 1))+
+  #scale_y_discrete(labels = function(x) str_split_i(x,"_",2))+
+  scale_x_log10()+
+  theme_bw()+
+  geom_vline(xintercept = 1,linetype = "dashed")+
+  geom_text(aes(label = paste0("p : ",round(p.value,digits = 3))),
+            col = "black",
+            vjust = -1,
+            inherit.aes = TRUE)+
+  scale_color_manual(values = c("LUAD" = "blue", "LUSC" = "orange", "Other" = "gray40", "All" = "black"),name = "Histology")+
+  theme(axis.text.x = element_text(size = 10),
+        axis.text.y = element_text(size = 10),
+        axis.title.x = element_text(size = 10),
+        axis.title.y = element_text(size = 10))+
+  labs(x = "HR",y = "Histology")
+
+p
+```
+
+
+# density of features from imaging modules
+here we check what the mean density of all features from each module is. we only use density features, not the marker expression
+```{r}
+library(dplyr)
+
+
+df <- read.csv(paste0(OUT,"/imaging_feature_clusters_TPM.csv"))
+
+# ── 1. Imaging data ────────────────────────────────────────────────────────────
+
+read_img <- function(fname) {
+  d <- read.csv(file.path(OUT, fname), row.names = 1, check.names = FALSE)
+  d
+}
+
+ct_p1  <- read_img("celltypes_minor_density_dat_p1.csv")
+ct_p2  <- read_img("celltypes_minor_density_dat_p2.csv")
+sp_p1  <- read_img("cellohood_density_cellbased_p1.csv")
+sp_p2  <- read_img("cellohood_density_cellbased_p2.csv")
+mif_p1 <- read_img("celltypes_density_IF1.csv")
+mif_p2 <- read_img("celltypes_density_IF2.csv")
+mif_p3 <- read_img("celltypes_density_IF3.csv")
+mean_p1 <- read_img("mean_marker_expr_per_celltype_p1.csv")
+mean_p2 <- read_img("mean_marker_expr_per_celltype_p2.csv")
+#int_if1 <- read_img("cell-cell-pair_interactions_directional_IF1.csv")
+#int_if2 <- read_img("cell-cell-pair_interactions_directional_IF2.csv")
+#int_if3 <- read_img("cell-cell-pair_interactions_directional_IF3.csv")
+#int_p1 <- read_img("cell-pair_interactions_celltypes_minor_directional_P1.csv")
+#int_p2 <- read_img("cell-pair_interactions_celltypes_minor_directional_P2.csv")
+
+# Add source prefix to feature names to avoid collisions on merge
+prefix_cols <- function(df, prefix) {
+  colnames(df) <- paste0(prefix, "_", colnames(df))
+  df
+}
+
+ct_p1  <- prefix_cols(ct_p1,  "IMC1")
+ct_p2  <- prefix_cols(ct_p2,  "IMC2")
+sp_p1  <- prefix_cols(sp_p1,  "SP1")
+sp_p2  <- prefix_cols(sp_p2,  "SP2")
+mif_p1 <- prefix_cols(mif_p1, "mIF1")
+mif_p2 <- prefix_cols(mif_p2, "mIF2")
+mif_p3 <- prefix_cols(mif_p3, "mIF3")
+mean_p1 <- prefix_cols(mean_p1,"exp1")
+mean_p2 <- prefix_cols(mean_p2,"exp2")
+#int_if1 <- prefix_cols(int_if1, "intIF1")
+#int_if2 <- prefix_cols(int_if2, "intIF2")
+#int_if3 <- prefix_cols(int_if3, "intIF3")
+#int_p1 <- prefix_cols(int_p1, "intP1")
+#int_p2 <- prefix_cols(int_p2, "intP2")
+
+# Merge all imaging modalities (outer join — keeps all patients)
+imaging_mat <- Reduce(function(a, b) merge(a, b, by = "row.names", all = TRUE) |>
+                        (\(x) { rownames(x) <- x$Row.names; x$Row.names <- NULL; x })(),
+                      list(ct_p1, ct_p2, sp_p1, sp_p2, mif_p1, mif_p2, mif_p3,mean_p1, mean_p2))
+
+imaging_mat <- imaging_mat %>%
+  select(-contains("exp"))
+all_cells <- rowSums(imaging_mat, na.rm = TRUE)
+p.list <- list()
+for (i in unique(df$meta_cluster_name)) {
+  feats <- df %>%
+    filter(!grepl("exp", feature),
+           meta_cluster_name == i) %>%
+  distinct(feature) %>%
+    pull(feature)
+  p.list[[i]] <- imaging_mat %>%
+    select(all_of(feats)) %>%
+    mutate(mean_density = rowMeans(across(all_of(feats)), na.rm = TRUE),
+           meta_cluster = i) %>%
+    select(mean_density, meta_cluster)
+}
+
+
+plot_df <- do.call(rbind, p.list)
+
+plot_df %>%
+  ggplot(aes(x = meta_cluster,y = mean_density))+
+  geom_boxplot(outliers = FALSE)+
+  geom_hline(yintercept = 50, col = "darkgreen")+
+  geom_hline(yintercept = 10, col = "red")+
+  geom_violin(aes(alpha = 0.5))+
+  scale_y_log10()+
+  theme_bw()+
+  theme(axis.text.x = element_text(angle = 90, vjust = .5, hjust = 1),
+        legend.position = "none")
+```
+
